@@ -1,8 +1,9 @@
-import os, re, json, time, sqlite3, logging, calendar
+import os, re, json, time, base64, sqlite3, logging, calendar
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import gspread
+from anthropic import AsyncAnthropic
 from gspread.utils import PasteType
 from dotenv import load_dotenv
 from telegram import (Update, InlineKeyboardButton as Btn, InlineKeyboardMarkup as Kb,
@@ -31,9 +32,19 @@ CREATE TABLE IF NOT EXISTS words(word TEXT, kind TEXT, category TEXT,
 CREATE TABLE IF NOT EXISTS limits(category TEXT PRIMARY KEY, amount REAL);
 """)
 
-HINTS = {"кофе": "Еда вне дома", "обед": "Еда вне дома", "продукты": "Продукты",
-         "бенз": "Транспорт", "мойка": "Мойка авто", "бар": "Бары и рестораны",
-         "чаевые": "Чаевые", "чай": "Чаевые", "зарплата": "Зарплата", "кешбэк": "Кешбэк"}
+# Ключевые слова: * в конце = начало слова. Названия категорий как в «Справочниках»
+KEYWORDS = {
+    "Бары и рестораны": "ресторан* бар паб пиво суши* пицц*",
+    "Еда вне дома": "кофе* обед* завтрак* ужин* столов* кафе шаурм* бургер*",
+    "Продукты": "продукт* супермаркет* пятерочк* пятёрочк* магнит перекрест* молоко хлеб* овощ* фрукт*",
+    "Транспорт": "бенз* топлив* азс такси метро автобус* парковк* проезд*",
+    "Мойка авто": "мойк* автомойк*",
+    "Чаевые": "чай чаевые",
+    "Зарплата": "зарплат* аванс*",
+    "Кешбэк": "кешб* кэшб*",
+}
+receipts = AsyncAnthropic() if os.getenv("ANTHROPIC_API_KEY") else None
+RECEIPT_MODEL = os.getenv("RECEIPT_MODEL", "claude-haiku-5-5")
 
 # лист, колонка даты, диапазон записи, колонки с формулами
 SHEETS = {"exp": ("Расходы", 1, "A", "D", ("E", "F")),
@@ -233,17 +244,127 @@ def parse(text):
     return bool(m[1]), day.isoformat(), amount, note
 
 
+def keyword(word):
+    for name, stems in KEYWORDS.items():
+        for k in stems.split():
+            if word == k or (k.endswith("*") and word.startswith(k[:-1])):
+                return name
+
+
 def guess(note, kind):
     low, cats = note.lower(), categories(kind)
+    words = re.findall(r"\w+", low)
+    for w in words:   # сначала то, что вы подтверждали раньше
+        row = db.execute("SELECT category FROM words WHERE word=? AND kind=?", (w, kind)).fetchone()
+        if row and row["category"] in cats:
+            return row["category"]
     for c in cats:
         if c.strip().lower() in low:
             return c
-    for w in re.findall(r"\w+", low):
-        row = db.execute("SELECT category FROM words WHERE word=? AND kind=?", (w, kind)).fetchone()
-        name = row["category"] if row else HINTS.get(w)
+    for w in words:
+        name = keyword(w)
         for c in cats:
-            if name and c.strip() == name.strip():
+            if name and c.strip() == name:
                 return c
+
+
+def learn(note, kind, cat):
+    for w in re.findall(r"[^\W\d]{3,}", note.lower()):
+        db.execute("INSERT OR REPLACE INTO words VALUES(?,?,?)", (w, kind, cat))
+    db.commit()
+
+
+# ---------- черновики: несколько строк и чеки ----------
+
+def preview(key, draft):
+    lines, buttons = ["Проверьте, всё верно?"], []
+    for n, it in enumerate(draft["items"]):
+        sign = "+" if it["kind"] == "inc" else ""
+        cat = it["cat"].strip() if it["cat"] else "❓ не определена"
+        lines.append(f"{n + 1}. {it['note'][:40]} {sign}{money(it['amount'])} → {cat}")
+        buttons.append(Btn(f"✏️ {n + 1}", callback_data=f"e:{key}:{n}"))
+    days = sorted({it["day"] for it in draft["items"]})
+    lines.append(f"Дата: {', '.join(days)}")
+    if draft.get("warn"):
+        lines.append(draft["warn"])
+    rows = [buttons[i:i + 5] for i in range(0, len(buttons), 5)]
+    rows.append([Btn("✅ Всё верно", callback_data=f"ok:{key}"),
+                 Btn("✖️ Отмена", callback_data=f"no:{key}")])
+    return "\n".join(lines)[:4000], Kb(rows)
+
+
+async def offer(ctx, send, items, receipt=False, warn=""):
+    key = str(time.time_ns())
+    draft = ctx.user_data.setdefault("drafts", {})[key] = {
+        "items": items, "receipt": receipt, "warn": warn}
+    text, kb = preview(key, draft)
+    await send(text, reply_markup=kb)
+
+
+async def confirm(draft, send):
+    items = draft["items"]
+    for it in items:
+        learn(it["note"], it["kind"], it["cat"])
+    if draft["receipt"]:   # одна строка в таблице на категорию
+        merged = {}
+        for it in items:
+            m = merged.setdefault((it["day"], it["cat"]), {**it, "amount": 0, "names": []})
+            m["amount"] = round(m["amount"] + it["amount"], 2)
+            m["names"].append(it["note"])
+        items = [{**m, "note": ("Чек: " + ", ".join(m["names"]))[:200]} for m in merged.values()]
+    for it in items:
+        await save(add_op(it["kind"], it["day"], it["amount"], it["cat"], it["note"]), send)
+
+
+async def read_receipt(data, mime):
+    cats = [c.strip() for c in categories("exp")]
+    prompt = (
+        "Это фото чека. Верни только JSON: "
+        '{"date":"ГГГГ-ММ-ДД или null","currency":"код валюты","total":число,'
+        '"items":[{"name":"коротко","amount":число,"category":"..."}]}. '
+        "amount это стоимость позиции с учётом количества и скидок. "
+        f"category строго из списка: {json.dumps(cats, ensure_ascii=False)}. "
+        'Если не подходит ни одна, null. Если это не чек, верни {"items":[]}.')
+    r = await receipts.messages.create(
+        model=RECEIPT_MODEL, max_tokens=8000,
+        messages=[{"role": "user", "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": mime,
+                                         "data": base64.b64encode(data).decode()}},
+            {"type": "text", "text": prompt}]}])
+    text = "".join(b.text for b in r.content if b.type == "text")
+    return json.loads(text[text.index("{"):text.rindex("}") + 1])
+
+
+async def on_photo(update: Update, ctx):
+    msg = update.message
+    if update.effective_user.id != OWNER:
+        return
+    if not receipts:
+        await msg.reply_text("Для чеков добавьте ANTHROPIC_API_KEY в .env")
+        return
+    await msg.reply_text("Читаю чек…")
+    src = msg.document or msg.photo[-1]
+    mime = msg.document.mime_type if msg.document else "image/jpeg"
+    file = await src.get_file()
+    res = await read_receipt(bytes(await file.download_as_bytearray()), mime)
+    cats = {c.strip(): c for c in categories("exp")}
+    day = (to_date(res.get("date")) or today()).isoformat()
+    items = []
+    for i in res.get("items", []):
+        amount, note = to_num(i.get("amount")), str(i.get("name", ""))
+        if amount:
+            items.append({"kind": "exp", "day": day, "amount": amount, "note": note,
+                          "cat": cats.get(i.get("category")) or guess(note, "exp")})
+    if not items:
+        await msg.reply_text("Не нашёл позиций. Сфотографируйте чек целиком и при хорошем свете.")
+        return
+    warn = []
+    got, need = sum(i["amount"] for i in items), to_num(res.get("total"))
+    if need and abs(got - need) > 1:
+        warn.append(f"⚠️ Сумма позиций {got:.2f}, а итог чека {need:.2f}")
+    if res.get("currency") not in (None, "RUB"):
+        warn.append(f"⚠️ Чек в валюте {res['currency']}, суммы не пересчитаны в рубли")
+    await offer(ctx, msg.reply_text, items, receipt=True, warn="\n".join(warn))
 
 
 def write(op):
@@ -354,13 +475,17 @@ async def on_text(update: Update, ctx):
         ctx.user_data.pop("wait", None)
         await on_menu(text, update, ctx)
         return
-    p = parse(text)
-    if not p:
-        await send("Не вижу сумму. Пример: 250 кофе", reply_markup=MENU)
-        return
-    plus, day, amount, note = p
     wait = ctx.user_data.pop("wait", None)
+    lines = [x.strip() for x in text.splitlines() if x.strip()]
+    parsed = [parse(x) for x in lines]
+    if not parsed or not all(parsed):
+        bad = [x for x, p in zip(lines, parsed) if not p]
+        if wait:
+            ctx.user_data["wait"] = wait
+        await send("Не вижу сумму: " + "; ".join(bad)[:500], reply_markup=MENU)
+        return
     if wait and wait[0] == "limit":
+        amount = parsed[0][2]
         if amount:
             db.execute("INSERT OR REPLACE INTO limits VALUES(?,?)", (wait[1], amount))
         else:
@@ -368,18 +493,19 @@ async def on_text(update: Update, ctx):
         db.commit()
         await send("\n".join(limit_lines()) or "Лимит убран")
         return
+    items = []
+    for plus, day, amount, note in parsed:
+        if wait:   # категория уже выбрана кнопкой
+            kind, cat = wait
+        else:
+            kind = "inc" if plus or guess(note, "inc") else "exp"
+            cat = guess(note, kind)
+        items.append({"kind": kind, "day": day, "amount": amount, "note": note, "cat": cat})
     if wait:
-        kind, cat = wait
+        for it in items:
+            await save(add_op(it["kind"], it["day"], it["amount"], it["cat"], it["note"]), send)
     else:
-        kind = "inc" if plus or guess(note, "inc") else "exp"
-        cat = guess(note, kind)
-    op_id = add_op(kind, day, amount, cat, note)
-    if cat:
-        await save(op_id, send)
-    else:
-        cats = ctx.user_data["cats"] = categories(kind)
-        await send("Какая категория?", reply_markup=grid(
-            [Btn(c.strip(), callback_data=f"c:{op_id}:{i}") for i, c in enumerate(cats)]))
+        await offer(ctx, send, items)
 
 
 async def on_button(update: Update, ctx):
@@ -389,7 +515,36 @@ async def on_button(update: Update, ctx):
         return
     action, arg, *rest = q.data.split(":")
     send = q.message.reply_text
-    if action == "a":
+    if action in ("ok", "no", "e", "set"):
+        drafts = ctx.user_data.get("drafts", {})
+        draft = drafts.get(arg)
+        if not draft:
+            await q.edit_message_text("Кнопка устарела, отправьте ещё раз")
+            return
+        if action == "no":
+            drafts.pop(arg)
+            await q.edit_message_text("Отменил, ничего не записано")
+        elif action == "e":
+            it = draft["items"][int(rest[0])]
+            cats = it["options"] = categories(it["kind"])
+            await q.edit_message_text(
+                f"Категория для «{it['note']}» {money(it['amount'])}:",
+                reply_markup=grid([Btn(c.strip(), callback_data=f"set:{arg}:{rest[0]}:{i}")
+                                   for i, c in enumerate(cats)]))
+        elif action == "set":
+            it = draft["items"][int(rest[0])]
+            it["cat"] = it["options"][int(rest[1])]
+            text, kb = preview(arg, draft)
+            await q.edit_message_text(text, reply_markup=kb)
+        else:
+            missing = [str(n + 1) for n, i in enumerate(draft["items"]) if not i["cat"]]
+            if missing:
+                await send("Сначала выберите категорию для: " + ", ".join(missing))
+                return
+            drafts.pop(arg)
+            await q.edit_message_text("Записываю…")
+            await confirm(draft, send)
+    elif action == "a":
         cats = ctx.user_data.get("cats") or categories(arg)
         cat = cats[int(rest[0])]
         ctx.user_data["wait"] = (arg, cat)
@@ -427,14 +582,6 @@ async def on_button(update: Update, ctx):
             return
         if action == "u":
             await q.edit_message_text(undo(op))
-        elif action == "c" and not op["category"]:
-            cats = ctx.user_data.get("cats") or categories(op["kind"])
-            cat = cats[int(rest[0])]
-            db.execute("UPDATE ops SET category=? WHERE id=?", (cat, arg))
-            for w in re.findall(r"[^\W\d]{3,}", op["note"].lower()):
-                db.execute("INSERT OR REPLACE INTO words VALUES(?,?,?)", (w, op["kind"], cat))
-            db.commit()
-            await save(op["id"], q.edit_message_text)
 
 
 async def sync(update: Update, _):
@@ -457,5 +604,6 @@ app = Application.builder().token(os.environ["BOT_TOKEN"]).build()
 app.add_handler(CommandHandler("sync", sync))
 app.add_handler(CallbackQueryHandler(on_button))
 app.add_handler(MessageHandler(filters.TEXT, on_text))
+app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, on_photo))
 app.add_error_handler(on_error)
 app.run_polling()
