@@ -14,7 +14,14 @@ logging.basicConfig(level=logging.WARNING)
 OWNER = int(os.getenv("OWNER_ID", "0"))
 TZ = ZoneInfo(os.getenv("TZ_NAME", "Europe/Moscow"))
 
-book = gspread.service_account("service_account.json").open_by_key(os.environ["SHEET_ID"])
+# Ключ сервисного аккаунта: JSON целиком в переменной GOOGLE_CREDENTIALS
+# (для хостинга), либо файл service_account.json рядом (для локального запуска)
+if os.getenv("GOOGLE_CREDENTIALS"):
+    creds = json.loads(os.environ["GOOGLE_CREDENTIALS"])
+    gc = gspread.service_account_from_dict(creds)
+else:
+    gc = gspread.service_account("service_account.json")
+book = gc.open_by_key(os.environ["SHEET_ID"])
 db = sqlite3.connect("money.db")
 db.row_factory = sqlite3.Row
 db.executescript("""
