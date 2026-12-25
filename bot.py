@@ -1,5 +1,5 @@
 import os, re, json, html, sqlite3, logging
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import gspread
@@ -22,7 +22,7 @@ if os.getenv("GOOGLE_CREDENTIALS"):
 else:
     gc = gspread.service_account("service_account.json")
 book = gc.open_by_key(os.environ["SHEET_ID"])
-db = sqlite3.connect("money.db")
+db = sqlite3.connect(":memory:")   # только кеш, всё хранится в таблице
 db.row_factory = sqlite3.Row
 db.executescript("""
 CREATE TABLE IF NOT EXISTS ops(id INTEGER PRIMARY KEY, kind TEXT, day TEXT,
@@ -35,6 +35,57 @@ try:
     db.execute("ALTER TABLE ops ADD COLUMN raw TEXT")
 except sqlite3.OperationalError:
     pass
+
+# --- Память бота на листе «Бот_память»: переживает перезапуски ---
+try:
+    memory = book.worksheet("Бот_память")
+except gspread.WorksheetNotFound:
+    memory = book.add_worksheet("Бот_память", rows=501, cols=12)
+
+
+def persist():
+    db.commit()
+    ops = db.execute("""SELECT id,kind,day,amount,category,note,row,raw FROM ops
+        ORDER BY id DESC LIMIT 500""").fetchall()
+    words = db.execute("SELECT word,kind,category FROM words LIMIT 500").fetchall()
+
+    def pad(rows, width):
+        data = [["" if v is None else v for v in r] for r in rows]
+        return data + [[""] * width] * (500 - len(data))
+    try:
+        memory.batch_update([{"range": "A2:H501", "values": pad(ops, 8)},
+                             {"range": "J2:L501", "values": pad(words, 3)}])
+    except Exception:
+        logging.exception("memory")
+
+
+def restore():
+    for rng, table, width in (("A2:H501", "ops(id,kind,day,amount,category,note,row,raw)", 8),
+                              ("J2:L501", "words(word,kind,category)", 3)):
+        for r in memory.get(rng, value_render_option="UNFORMATTED_VALUE"):
+            if r and r[0] != "":
+                r = [None if v == "" else v for v in r + [""] * (width - len(r))]
+                if width == 8:
+                    r[5] = r[5] or ""
+                db.execute(f"INSERT OR REPLACE INTO {table} VALUES({','.join('?' * width)})", r)
+    db.commit()
+
+
+def refresh():
+    """Перечитывает все доходы и расходы из таблицы, включая внесённые вручную."""
+    db.execute("DROP TABLE IF EXISTS sheet_ops")
+    db.execute("CREATE TABLE sheet_ops(kind, day, category, amount, n)")
+    for kind, name, rng, d, c, a in (("exp", "Расходы", "A2:C", 0, 1, 2),
+                                     ("inc", "Доходы", "B2:D", 0, 1, 2)):
+        rows = book.worksheet(name).get(rng, value_render_option="UNFORMATTED_VALUE")
+        for n, r in enumerate(rows):
+            if len(r) > a and isinstance(r[d], (int, float)) and isinstance(r[a], (int, float)):
+                day = date(1899, 12, 30) + timedelta(days=int(r[d]))
+                db.execute("INSERT INTO sheet_ops VALUES(?,?,?,?,?)",
+                           (kind, day.isoformat(), str(r[c]), r[a], n))
+
+
+restore()
 
 # Сокращения: слово -> (тип, категория). В комментарий они не попадают.
 ALIASES = {}
@@ -152,7 +203,7 @@ def money(x):
 
 
 def total(kind, since, until):
-    return db.execute("""SELECT COALESCE(SUM(amount),0) FROM ops WHERE kind=?
+    return db.execute("""SELECT COALESCE(SUM(amount),0) FROM sheet_ops WHERE kind=?
         AND category IS NOT NULL AND day BETWEEN ? AND ?""", (kind, since, until)).fetchone()[0]
 
 
@@ -173,13 +224,14 @@ async def save(op_id, send):
     try:
         row = write(op)
         db.execute("UPDATE ops SET row=? WHERE id=?", (row, op_id))
-        db.commit()
+        persist()
         status = "✅ в таблице"
     except Exception:
         logging.exception("sheet")
         status = "⚠️ только в боте, повтори /sync"
     icon = "🟢 +" if op["kind"] == "inc" else "🔴 −"
     today = datetime.now(TZ).date().isoformat()
+    refresh()
     day_sum = total(op["kind"], today, today)
     label = "Доход" if op["kind"] == "inc" else "Расход"
     note = f"\n💬 {html.escape(op['note'])}" if op["note"] else ""
@@ -195,10 +247,15 @@ def clear_row(op):
     if op["row"]:
         name, rng = (("Расходы", "A{0}:D{0}") if op["kind"] == "exp"
                      else ("Доходы", "B{0}:D{0}"))
-        book.worksheet(name).batch_clear([rng.format(op["row"])])
+        ws = book.worksheet(name)
+        cell = ("C" if op["kind"] == "exp" else "D") + str(op["row"])
+        if ws.acell(cell, value_render_option="UNFORMATTED_VALUE").value != op["amount"]:
+            raise RuntimeError("row changed")
+        ws.batch_clear([rng.format(op["row"])])
 
 
 def report(period):
+    refresh()
     now = datetime.now(TZ).date()
     today = now.isoformat()
     since = today if period == "today" else today[:8] + "01"
@@ -207,7 +264,7 @@ def report(period):
     out = [f"<b>{title}</b>", f"🟢 Доходы: <b>{money(inc)}</b>",
            f"🔴 Расходы: <b>{money(exp)}</b>", f"💰 Баланс: <b>{money(inc - exp)}</b>"]
     for kind, name in (("exp", "Расходы"), ("inc", "Доходы")):
-        rows = db.execute("""SELECT category, SUM(amount) s FROM ops WHERE kind=?
+        rows = db.execute("""SELECT category, SUM(amount) s FROM sheet_ops WHERE kind=?
             AND category IS NOT NULL AND day BETWEEN ? AND ?
             GROUP BY category ORDER BY s DESC""", (kind, since, today)).fetchall()
         if rows:
@@ -223,13 +280,14 @@ def report(period):
         before = total("exp", end.replace(day=1).isoformat(), same.isoformat())
         if before:
             out.append(f"\nРасходы к прошлому месяцу на эту дату: {(exp - before) / before:+.0%}")
-    out.append("\n<i>Учтено только записанное через бота</i>")
+    out.append("\n<i>По данным твоей таблицы</i>")
     return "\n".join(out)
 
 
 def recent():
-    rows = db.execute("""SELECT * FROM ops WHERE category IS NOT NULL
-        ORDER BY id DESC LIMIT 10""").fetchall()
+    refresh()
+    rows = db.execute("""SELECT * FROM sheet_ops
+        ORDER BY day DESC, n DESC LIMIT 10""").fetchall()
     return "\n".join(
         f"{'🟢' if r['kind'] == 'inc' else '🔴'} {r['day'][8:]}.{r['day'][5:7]} · "
         f"<b>{money(r['amount'])}</b> · {html.escape(r['category'].strip())}" for r in rows
@@ -257,7 +315,7 @@ async def on_text(update: Update, _):
         kind, cat, note = classify(raw, plus)
         cur = db.execute("INSERT INTO ops(kind,day,amount,category,note,raw) VALUES(?,?,?,?,?,?)",
                          (kind, day, amount, cat, note, raw))
-        db.commit()
+        persist()
         if cat:
             await save(cur.lastrowid, msg.reply_text)
         else:
@@ -274,28 +332,32 @@ async def on_button(update: Update, _):
     op = get(op_id)
     if not op:
         return
+    if action in ("e", "k", "u"):
+        try:
+            clear_row(op)
+        except RuntimeError:
+            await q.edit_message_text("Эта строка в таблице уже изменилась, поправь её вручную")
+            return
     if action == "c" and not op["category"]:
         cat = categories(op["kind"])[int(extra[0])]
         db.execute("UPDATE ops SET category=? WHERE id=?", (cat, op_id))
         for w in re.findall(r"[^\W\d]{2,}", (op["raw"] or "").lower()):
             db.execute("DELETE FROM words WHERE word=?", (w,))
             db.execute("INSERT INTO words VALUES(?,?,?)", (w, op["kind"], cat))
-        db.commit()
+        persist()
         await save(op["id"], q.edit_message_text)
     elif action in ("e", "k"):
-        clear_row(op)
         kind = op["kind"]
         if action == "k":
             kind = "inc" if kind == "exp" else "exp"
         db.execute("UPDATE ops SET kind=?, category=NULL, row=NULL, note=? WHERE id=?",
                    (kind, op["raw"] or op["note"], op_id))
-        db.commit()
+        persist()
         await q.edit_message_text(f"{money(op['amount'])}: выбери категорию",
                                   reply_markup=picker(op["id"], kind))
     elif action == "u":
-        clear_row(op)
         db.execute("DELETE FROM ops WHERE id=?", (op_id,))
-        db.commit()
+        persist()
         await q.edit_message_text("🗑 Удалено")
 
 
