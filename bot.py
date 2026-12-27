@@ -1,4 +1,4 @@
-import os, re, json, html, sqlite3, logging, asyncio
+import os, re, json, html, sqlite3, logging, asyncio, time
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, ROUND_HALF_UP
 from datetime import date, datetime, timedelta
@@ -16,14 +16,15 @@ load_dotenv()
 logging.basicConfig(level=logging.WARNING)
 OWNER = int(os.getenv("OWNER_ID", "0"))
 TZ = ZoneInfo(os.getenv("TZ_NAME", "Europe/Moscow"))
+SUMMARY_TIME = os.getenv("SUMMARY_TIME", "23:00")   # вечерняя сводка
 
 # Ключ сервисного аккаунта: JSON целиком в переменной GOOGLE_CREDENTIALS
 # (для хостинга), либо файл service_account.json рядом (для локального запуска)
 if os.getenv("GOOGLE_CREDENTIALS"):
     creds = json.loads(os.environ["GOOGLE_CREDENTIALS"])
-    gc = gspread.service_account_from_dict(creds)
+    gc = gspread.service_account_from_dict(creds, http_client=gspread.BackOffHTTPClient)
 else:
-    gc = gspread.service_account("service_account.json")
+    gc = gspread.service_account("service_account.json", http_client=gspread.BackOffHTTPClient)
 book = gc.open_by_key(os.environ["SHEET_ID"])
 db = sqlite3.connect(":memory:")   # только кеш, всё хранится в таблице
 db.row_factory = sqlite3.Row
@@ -32,6 +33,15 @@ db.row_factory = sqlite3.Row
 google = ThreadPoolExecutor(max_workers=1)
 lock = asyncio.Lock()   # чтобы кнопки не срабатывали посреди записи
 inflight = set()        # операции, которые сейчас записываются
+trash = {}              # удалённое, чтобы можно было вернуть (до перезапуска)
+last_id = 0
+
+
+def new_id():
+    """Номера не повторяются, чтобы старые кнопки не попали в новую запись."""
+    global last_id
+    last_id = max(last_id + 1, int(time.time() * 1000))
+    return last_id
 
 
 async def in_google(func, *args):
@@ -88,19 +98,30 @@ def restore():
     db.commit()
 
 
+SHEETS = {}
+
+
+def sheet(name):   # каждый поиск листа тратит лимит Google, поэтому запоминаем
+    if name not in SHEETS:
+        SHEETS[name] = book.worksheet(name)
+    return SHEETS[name]
+
+
 def fetch():
-    """Читает из таблицы все операции (включая ручные) и списки категорий."""
+    """Одним запросом читает все операции (включая ручные) и списки категорий."""
+    answer = book.values_batch_get(
+        ["Расходы!A2:D", "Доходы!B2:D", "Справочники!B2:B", "Справочники!I2:I"],
+        params={"valueRenderOption": "UNFORMATTED_VALUE"})
+    exp, inc, exp_cats, inc_cats = [r.get("values", []) for r in answer["valueRanges"]]
     result = []
-    for kind, name, rng, d, c, a in (("exp", "Расходы", "A2:C", 0, 1, 2),
-                                     ("inc", "Доходы", "B2:D", 0, 1, 2)):
-        rows = book.worksheet(name).get(rng, value_render_option="UNFORMATTED_VALUE")
+    for kind, rows in (("exp", exp), ("inc", inc)):
         for n, r in enumerate(rows):
-            if len(r) > a and isinstance(r[d], (int, float)) and isinstance(r[a], (int, float)):
-                day = date(1899, 12, 30) + timedelta(days=int(r[d]))
-                result.append((kind, day.isoformat(), str(r[c]), r[a], n))
-    ref = book.worksheet("Справочники")
-    cats = {kind: [v for v in ref.col_values(col)[1:] if v.strip()]
-            for kind, col in (("exp", 2), ("inc", 9))}   # B и I
+            if len(r) > 2 and isinstance(r[0], (int, float)) and isinstance(r[2], (int, float)):
+                day = date(1899, 12, 30) + timedelta(days=int(r[0]))
+                note = str(r[3]) if kind == "exp" and len(r) > 3 else ""
+                result.append((kind, day.isoformat(), str(r[1]), r[2], n, note))
+    cats = {kind: [str(r[0]) for r in rows if r and str(r[0]).strip()]
+            for kind, rows in (("exp", exp_cats), ("inc", inc_cats))}
     return result, cats
 
 
@@ -110,8 +131,8 @@ CATS = {}
 def apply(data):
     rows, cats = data
     db.execute("DROP TABLE IF EXISTS sheet_ops")
-    db.execute("CREATE TABLE sheet_ops(kind, day, category, amount, n)")
-    db.executemany("INSERT INTO sheet_ops VALUES(?,?,?,?,?)", rows)
+    db.execute("CREATE TABLE sheet_ops(kind, day, category, amount, n, note)")
+    db.executemany("INSERT INTO sheet_ops VALUES(?,?,?,?,?,?)", rows)
     CATS.update(cats)
 
 
@@ -179,11 +200,11 @@ def write(op):
     """Пишет операцию в первую свободную строку и возвращает её номер."""
     safe = "'" + op["note"] if op["note"][:1] in "=+-" else op["note"]
     if op["kind"] == "exp":
-        ws = book.worksheet("Расходы")
+        ws = sheet("Расходы")
         date_col, first, last, formulas = 1, "A", "D", ("E", "F")
         values = [op["day"], op["category"], op["amount"], safe]
     else:
-        ws = book.worksheet("Доходы")
+        ws = sheet("Доходы")
         date_col, first, last, formulas = 2, "B", "D", ("A",)
         values = [op["day"], op["category"], op["amount"]]
     row = len(ws.col_values(date_col)) + 1
@@ -191,9 +212,12 @@ def write(op):
         ws.add_rows(200)
     ws.update(values=[values], range_name=f"{first}{row}:{last}{row}",
               value_input_option="USER_ENTERED")
-    for col in formulas:   # если протянутые формулы закончились
-        if not ws.acell(f"{col}{row}", value_render_option="FORMULA").value:
-            ws.copy_range(f"{col}2", f"{col}{row}", paste_type=PasteType.formula)
+    try:   # строка уже записана: ошибка здесь не повод писать её второй раз
+        for col in formulas:   # если протянутые формулы закончились
+            if not ws.acell(f"{col}{row}", value_render_option="FORMULA").value:
+                ws.copy_range(f"{col}2", f"{col}{row}", paste_type=PasteType.formula)
+    except Exception:
+        logging.exception("formulas")
     return row
 
 
@@ -242,81 +266,159 @@ def total(kind, since, until):
         AND category IS NOT NULL AND day BETWEEN ? AND ?""", (kind, since, until)).fetchone()[0]
 
 
-def picker(op_id, kind):
-    buttons = [Btn(c.strip(), callback_data=f"c:{op_id}:{i}")
+def picker(op, kind):
+    op_id = op["id"]
+    buttons = [Btn(c.strip(), callback_data=f"c:{op_id}:{i}:{kind}")
                for i, c in enumerate(categories(kind))]
     rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
-    other = "⇄ Это доход" if kind == "exp" else "⇄ Это расход"
-    rows.append([Btn(other, callback_data=f"k:{op_id}"),
-                 Btn("✖ Отмена", callback_data=f"u:{op_id}")])
+    other = "inc" if kind == "exp" else "exp"
+    back = f"o:{op_id}" if op["category"] else f"u:{op_id}"
+    rows.append([Btn("⇄ Это доход" if kind == "exp" else "⇄ Это расход",
+                     callback_data=f"k:{op_id}:{other}"),
+                 Btn("✖ Отмена", callback_data=back)])
     return Kb(rows)
+
+
+def short(op):
+    icon = "🟢 +" if op["kind"] == "inc" else "🔴 −"
+    note = f" · {html.escape(op['note'])}" if op["note"] else ""
+    return (f"{icon}<b>{money(op['amount'])}</b> · "
+            f"{html.escape(op['category'].strip())}{note}")
+
+
+def today_total(kind):
+    today = datetime.now(TZ).date().isoformat()
+    result = total(kind, today, today)
+    for i in inflight:   # ещё не записанные тоже считаем
+        p = get(i)
+        if p and not p["row"] and p["kind"] == kind and p["day"] == today:
+            result += p["amount"]
+    return result
 
 
 def card(op, status):
     icon = "🟢 +" if op["kind"] == "inc" else "🔴 −"
-    today = datetime.now(TZ).date().isoformat()
-    day_sum = total(op["kind"], today, today)
-    for i in inflight:   # ещё не записанные тоже считаем
-        p = get(i)
-        if p and not p["row"] and p["kind"] == op["kind"] and p["day"] == today:
-            day_sum += p["amount"]
     label = "Доход" if op["kind"] == "inc" else "Расход"
     note = f"\n💬 {html.escape(op['note'])}" if op["note"] else ""
     text = (f"{icon}<b>{money(op['amount'])}</b>\n🏷 {html.escape(op['category'].strip())}{note}\n"
             f"🗓 {op['day'][8:]}.{op['day'][5:7]} · {status}\n\n"
-            f"<i>{label} за сегодня: {money(day_sum)}</i>")
-    buttons = Kb([[Btn("✏️ Изменить", callback_data=f"e:{op['id']}"),
-                   Btn("🗑 Удалить", callback_data=f"u:{op['id']}")]])
+            f"<i>{label} за сегодня: {money(today_total(op['kind']))}</i>")
+    i = op["id"]
+    other, name = ("inc", "доход") if op["kind"] == "exp" else ("exp", "расход")
+    buttons = Kb([[Btn("🏷 Категория", callback_data=f"e:{i}"),
+                   Btn("✏️ Сумма и текст", callback_data=f"a:{i}")],
+                  [Btn(f"⇄ Это {name}", callback_data=f"k:{i}:{other}"),
+                   Btn("🗑 Удалить", callback_data=f"u:{i}")]])
     return {"text": text, "parse_mode": "HTML", "reply_markup": buttons}
 
 
-async def save(op_id, send, app):
-    op = get(op_id)
-    if not op or op["row"] or op_id in inflight:
+def view(ids, failed=()):
+    """Карточка одной записи или общая на всю пачку."""
+    ops = [op for op in map(get, ids) if op and op["category"]]
+    if not ops:
+        return None
+
+    def mark(op):
+        return "⚠️" if op["id"] in failed else "✅" if op["row"] else "⏳"
+    if len(ids) == 1:
+        words = {"✅": "✅ в таблице", "⏳": "⏳ записываю…",
+                 "⚠️": "⚠️ только в боте, повтори /sync"}
+        return card(ops[0], words[mark(ops[0])])
+    out = [f"<b>Записей: {len(ops)}</b>"]
+    out += [f"{n}. {short(op)} {mark(op)}" for n, op in enumerate(ops, 1)]
+    out.append(f"\n<i>За сегодня: доход {money(today_total('inc'))}, "
+               f"расход {money(today_total('exp'))}</i>")
+    if failed:
+        out.append("⚠️ — только в боте, повтори /sync")
+    out.append("Изменить запись — нажми её номер.")
+    buttons = [Btn(f"✏️ {n}", callback_data=f"o:{op['id']}") for n, op in enumerate(ops, 1)]
+    return {"text": "\n".join(out), "parse_mode": "HTML",
+            "reply_markup": Kb([buttons[i:i + 4] for i in range(0, len(buttons), 4)])}
+
+
+async def save(ids, send, app):
+    ids = [i for i in ids if (op := get(i)) and not op["row"] and i not in inflight]
+    if not ids:
         return
-    inflight.add(op_id)
+    inflight.update(ids)
     message = None
     try:
-        message = await send(**card(op, "⏳ записываю…"))
+        message = await send(**view(ids))
     except Exception:
         logging.exception("card")
-    app.create_task(finish(op_id, message))
+    app.create_task(finish(ids, message))
 
 
-async def finish(op_id, message):
+async def finish(ids, message):
     async with lock:
+        failed = set()
         try:
-            op = get(op_id)
-            if not op or not op["category"]:   # успели удалить или изменить
-                return
-            status = "✅ в таблице"
-            if not op["row"]:
+            for op_id in ids:
+                op = get(op_id)
+                if not op or op["row"] or not op["category"]:
+                    continue
                 try:
                     row = await in_google(write, dict(op))
                     db.execute("UPDATE ops SET row=? WHERE id=?", (row, op_id))
+                    db.execute("INSERT INTO sheet_ops VALUES(?,?,?,?,?,?)",
+                               (op["kind"], op["day"], op["category"], op["amount"],
+                                row - 2, op["note"]))
                     persist()
                 except Exception:
                     logging.exception("sheet")
-                    status = "⚠️ только в боте, повтори /sync"
-            try:
-                await refresh()
-            except Exception:
-                logging.exception("refresh")
-            if message:
-                await message.edit_text(**card(get(op_id), status))
+                    failed.add(op_id)
+            if not inflight - set(ids):   # перечитываем таблицу один раз
+                await safe_refresh()
+            shown = view(ids, failed)
+            if message and shown:
+                await message.edit_text(**shown)
         finally:
-            inflight.discard(op_id)
+            inflight.difference_update(ids)
+
+
+async def safe_refresh():
+    try:
+        await refresh()
+    except Exception:
+        logging.exception("refresh")
+
+
+def check_row(op):
+    """Возвращает лист, убедившись, что в строке всё ещё эта запись."""
+    ws = sheet("Расходы" if op["kind"] == "exp" else "Доходы")
+    cell = ("C" if op["kind"] == "exp" else "D") + str(op["row"])
+    if ws.acell(cell, value_render_option="UNFORMATTED_VALUE").value != op["amount"]:
+        raise RuntimeError("row changed")
+    return ws
 
 
 def clear_row(op):
     if op["row"]:
-        name, rng = (("Расходы", "A{0}:D{0}") if op["kind"] == "exp"
-                     else ("Доходы", "B{0}:D{0}"))
-        ws = book.worksheet(name)
-        cell = ("C" if op["kind"] == "exp" else "D") + str(op["row"])
-        if ws.acell(cell, value_render_option="UNFORMATTED_VALUE").value != op["amount"]:
-            raise RuntimeError("row changed")
-        ws.batch_clear([rng.format(op["row"])])
+        rng = "A{0}:D{0}" if op["kind"] == "exp" else "B{0}:D{0}"
+        check_row(op).batch_clear([rng.format(op["row"])])
+
+
+def update_row(old, new):
+    """Переписывает запись на том же месте."""
+    ws = check_row(old)
+    note = "'" + new["note"] if new["note"][:1] in "=+-" else new["note"]
+    values = [new["day"], new["category"], new["amount"]]
+    first = "B"
+    if new["kind"] == "exp":
+        values, first = values + [note], "A"
+    ws.update(values=[values], range_name=f"{first}{old['row']}:D{old['row']}",
+              value_input_option="USER_ENTERED")
+
+
+async def change(old, **fields):
+    """Меняет запись в таблице (если она там есть) и в боте."""
+    new = {**dict(old), **fields}
+    if old["row"]:
+        await in_google(update_row, dict(old), new)
+    db.execute("UPDATE ops SET day=?, amount=?, category=?, note=? WHERE id=?",
+               (new["day"], new["amount"], new["category"], new["note"], new["id"]))
+    persist()
+    await safe_refresh()
 
 
 def report(since, until, title, compare=False):
@@ -403,10 +505,32 @@ def parse_range(text):
 def recent():
     rows = db.execute("""SELECT * FROM sheet_ops
         ORDER BY day DESC, n DESC LIMIT 10""").fetchall()
-    return "\n".join(
-        f"{'🟢' if r['kind'] == 'inc' else '🔴'} {r['day'][8:]}.{r['day'][5:7]} · "
-        f"<b>{money(r['amount'])}</b> · {html.escape(r['category'].strip())}" for r in rows
-    ) or "Пока пусто"
+    if not rows:
+        return {"text": "Пока пусто"}
+    out, buttons = ["<b>Последние</b> (нажми номер, чтобы изменить)"], []
+    for num, r in enumerate(rows, 1):
+        out.append(f"{num}. {r['day'][8:]}.{r['day'][5:7]} {short(r)}")
+        buttons.append(Btn(str(num),
+                           callback_data=f"l:{r['kind']}:{r['n'] + 2}:{r['day']}:{r['amount']}"))
+    return {"text": "\n".join(out), "parse_mode": "HTML",
+            "reply_markup": Kb([buttons[i:i + 5] for i in range(0, len(buttons), 5)])}
+
+
+def adopt(kind, row, day, amount):
+    """Находит запись бота для строки таблицы или заводит новую (для ручных строк)."""
+    r = db.execute("""SELECT * FROM sheet_ops WHERE kind=? AND n=? AND day=?
+        AND amount=?""", (kind, row - 2, day, amount)).fetchone()
+    if not r:
+        return None
+    op = db.execute("""SELECT id FROM ops WHERE kind=? AND row=? AND day=? AND amount=?
+        AND category=?""", (kind, row, day, r["amount"], r["category"])).fetchone()
+    if op:
+        return op["id"]
+    op_id = new_id()
+    db.execute("INSERT INTO ops(id,kind,day,amount,category,note,row,raw) VALUES(?,?,?,?,?,?,?,?)",
+               (op_id, kind, day, r["amount"], r["category"], r["note"], row, r["note"]))
+    persist()
+    return op_id
 
 
 async def on_text(update: Update, ctx):
@@ -416,8 +540,25 @@ async def on_text(update: Update, ctx):
         return
     text = msg.text.strip()
     waiting = ctx.user_data.pop("await_date", False)
+    editing = ctx.user_data.pop("edit", None)
     if text in ("📊 Статистика", "/stats"):
         await msg.reply_text("За какой период?", reply_markup=STATS)
+        return
+    # старые кнопки и команды тоже работают и обновляют меню
+    old = {"📊 Сегодня": "today", "/today": "today", "📅 Месяц": "month", "/month": "month"}
+    if text in old:
+        await refresh()
+        await msg.reply_text(period_report(old[text]), parse_mode="HTML", reply_markup=MENU)
+        return
+    if text == "🧾 Последние":
+        await refresh()
+        await msg.reply_text(**recent())
+        return
+    if text in ("❓ Помощь", "/start"):
+        await msg.reply_text(HELP, parse_mode="HTML", reply_markup=MENU)
+        return
+    if editing:
+        await edit_amount(msg, editing, text)
         return
     if waiting:
         rng = parse_range(text)
@@ -428,31 +569,51 @@ async def on_text(update: Update, ctx):
             await msg.reply_text(report(since.isoformat(), until.isoformat(), title),
                                  parse_mode="HTML", reply_markup=MENU)
             return
-    # старые кнопки и команды тоже работают и обновляют меню
-    old = {"📊 Сегодня": "today", "/today": "today", "📅 Месяц": "month", "/month": "month"}
-    if text in old or text == "🧾 Последние":
-        await refresh()
-        answer = period_report(old[text]) if text in old else recent()
-        await msg.reply_text(answer, parse_mode="HTML", reply_markup=MENU)
-        return
-    if text in ("❓ Помощь", "/start"):
-        await msg.reply_text(HELP, parse_mode="HTML", reply_markup=MENU)
-        return
+    ready = []
     for line in filter(None, text.splitlines()):
         p = parse(line)
         if not p:
-            await msg.reply_text("Не нашёл сумму. Пример: 250 чай", reply_markup=MENU)
+            await msg.reply_text(f"Не нашёл сумму: {line}. Пример: 250 чай", reply_markup=MENU)
             continue
         plus, day, amount, raw = p
         kind, cat, note = classify(raw, plus)
-        cur = db.execute("INSERT INTO ops(kind,day,amount,category,note,raw) VALUES(?,?,?,?,?,?)",
-                         (kind, day, amount, cat, note, raw))
+        op_id = new_id()
+        db.execute("INSERT INTO ops(id,kind,day,amount,category,note,raw) VALUES(?,?,?,?,?,?,?)",
+                   (op_id, kind, day, amount, cat, note, raw))
         persist()
         if cat:
-            await save(cur.lastrowid, msg.reply_text, ctx.application)
+            ready.append(op_id)
         else:
             await msg.reply_text(f"{money(amount)} · {raw}\nКакая категория?",
-                                 reply_markup=picker(cur.lastrowid, kind))
+                                 reply_markup=picker(get(op_id), kind))
+    await save(ready, msg.reply_text, ctx.application)
+
+
+async def edit_amount(msg, op_id, text):
+    p = parse(text)
+    async with lock:
+        op = get(op_id)
+        if not op:
+            await msg.reply_text("Эта запись уже удалена")
+            return
+        if not p:
+            await msg.reply_text("Не нашёл сумму, правка отменена")
+            return
+        _, day, amount, note = p
+        fields = {"amount": amount, "note": note or op["note"]}
+        if text.lower().startswith("вчера "):
+            fields["day"] = day
+        try:
+            await change(op, **fields)
+        except RuntimeError:
+            await msg.reply_text("Эта строка в таблице уже изменилась, открой «Последние» заново")
+            return
+        except Exception:
+            logging.exception("edit")
+            await msg.reply_text("Не получилось изменить, попробуй ещё раз")
+            return
+        status = "✅ изменено" if op["row"] else "⚠️ только в боте, повтори /sync"
+        await msg.reply_text(**card(get(op_id), status))
 
 
 async def on_button(update: Update, ctx):
@@ -461,6 +622,7 @@ async def on_button(update: Update, ctx):
     if q.from_user.id != OWNER:
         return
     action, arg, *extra = q.data.split(":")
+    ctx.user_data.pop("edit", None)
     if action == "s":
         if arg == "custom":
             ctx.user_data["await_date"] = True
@@ -474,43 +636,89 @@ async def on_button(update: Update, ctx):
                     raise
         return
     async with lock:
-        await on_op(q, ctx, action, int(arg), extra)
+        try:
+            if action == "l":
+                await refresh()
+                row, day, amount = extra
+                op_id = adopt(arg, int(row), day, float(amount))
+                if op_id:
+                    await q.message.reply_text(**card(get(op_id), "✅ в таблице"))
+                else:
+                    await q.message.reply_text("Список устарел, открой «Последние» заново")
+            else:
+                await on_op(q, ctx, action, int(arg), extra)
+        except RuntimeError:
+            await q.message.reply_text("Эта строка в таблице уже изменилась, открой «Последние» заново")
+        except Exception:
+            logging.exception("button")
+            await q.message.reply_text("Не получилось, попробуй ещё раз")
 
 
 async def on_op(q, ctx, action, op_id, extra):
     op = get(op_id)
-    if not op:
-        return
-    if action in ("e", "k", "u"):
-        try:
-            await in_google(clear_row, dict(op))
-        except RuntimeError:
-            await q.edit_message_text("Эта строка в таблице уже изменилась, поправь её вручную")
+    if action == "r":   # вернуть удалённое
+        data = trash.get(op_id)
+        if not data:
+            await q.message.reply_text("Уже не могу вернуть эту запись, введи её заново")
             return
-    if action == "c" and not op["category"]:
-        cat = categories(op["kind"])[int(extra[0])]
-        db.execute("UPDATE ops SET category=? WHERE id=?", (cat, op_id))
-        for w in re.findall(r"[^\W\d]{2,}", (op["raw"] or "").lower()):
-            db.execute("DELETE FROM words WHERE word=?", (w,))
-            db.execute("INSERT INTO words VALUES(?,?,?)", (w, op["kind"], cat))
+        db.execute("INSERT OR REPLACE INTO ops(id,kind,day,amount,category,note,raw) "
+                   "VALUES(:id,:kind,:day,:amount,:category,:note,:raw)", data)
         persist()
-        inflight.discard(op_id)
-        await save(op_id, q.edit_message_text, ctx.application)
+        del trash[op_id]
+        if data["category"]:
+            await save([op_id], q.edit_message_text, ctx.application)
+        else:
+            await q.edit_message_text(f"{money(data['amount'])}: выбери категорию",
+                                      reply_markup=picker(get(op_id), data["kind"]))
+        return
+    if not op:
+        await q.message.reply_text("Эта запись уже удалена")
+        return
+    state = "✅ в таблице" if op["row"] else "⚠️ только в боте, повтори /sync"
+    if action == "o":
+        if not op["category"]:
+            return
+        # из общей карточки открываем новой, чтобы она не пропала
+        is_batch = (q.message.text or "").startswith("Записей:")
+        send = q.message.reply_text if is_batch else q.edit_message_text
+        await send(**card(op, state))
+    elif action == "a":
+        ctx.user_data["edit"] = op_id
+        await q.message.reply_text(f"Напиши новую сумму и, если нужно, комментарий.\n"
+                                   f"Сейчас: {money(op['amount'])} {op['note']}")
     elif action in ("e", "k"):
         kind = op["kind"]
         if action == "k":
-            kind = "inc" if kind == "exp" else "exp"
-        db.execute("UPDATE ops SET kind=?, category=NULL, row=NULL, note=? WHERE id=?",
-                   (kind, op["raw"] or op["note"], op_id))
-        persist()
+            kind = extra[0] if extra else ("inc" if kind == "exp" else "exp")
+        # таблицу не трогаем, пока не выбрана новая категория
         await q.edit_message_text(f"{money(op['amount'])}: выбери категорию",
-                                  reply_markup=picker(op_id, kind))
-        await refresh()
+                                  reply_markup=picker(op, kind))
+    elif action == "c":
+        kind = extra[1] if len(extra) > 1 else op["kind"]
+        cat = categories(kind)[int(extra[0])]
+        # разовую смену расход/доход не запоминаем: «чай» останется чаевыми
+        if not op["category"] or kind == op["kind"]:
+            for w in re.findall(r"[^\W\d]{2,}", (op["raw"] or "").lower()):
+                db.execute("DELETE FROM words WHERE word=?", (w,))
+                db.execute("INSERT INTO words VALUES(?,?,?)", (w, kind, cat))
+        if op["category"] and kind == op["kind"] and op["row"]:
+            await change(op, category=cat)
+            await q.edit_message_text(**card(get(op_id), "✅ изменено"))
+            return
+        await in_google(clear_row, dict(op))   # переезд на другой лист
+        db.execute("UPDATE ops SET kind=?, category=?, row=NULL WHERE id=?", (kind, cat, op_id))
+        persist()
+        await safe_refresh()
+        await save([op_id], q.edit_message_text, ctx.application)
     elif action == "u":
+        await in_google(clear_row, dict(op))
+        trash[op_id] = dict(op)
         db.execute("DELETE FROM ops WHERE id=?", (op_id,))
         persist()
-        await q.edit_message_text("🗑 Удалено")
-        await refresh()
+        what = " · ".join(filter(None, [money(op["amount"]), (op["category"] or "").strip(), op["note"]]))
+        await q.edit_message_text(f"🗑 Удалено: {what}",
+                                  reply_markup=Kb([[Btn("↩️ Вернуть", callback_data=f"r:{op_id}")]]))
+        await safe_refresh()
 
 
 async def sync(update: Update, ctx):
@@ -519,11 +727,45 @@ async def sync(update: Update, ctx):
     ids = db.execute("SELECT id FROM ops WHERE row IS NULL AND category IS NOT NULL").fetchall()
     if not ids:
         await update.message.reply_text("Всё уже в таблице")
-    for r in ids:
-        await save(r["id"], update.message.reply_text, ctx.application)
+    await save([r["id"] for r in ids], update.message.reply_text, ctx.application)
 
 
-app = Application.builder().token(os.environ["BOT_TOKEN"]).build()
+def summary():
+    today = datetime.now(TZ).date().isoformat()
+    if not db.execute("SELECT 1 FROM sheet_ops WHERE day=?", (today,)).fetchone():
+        return "🌙 Сегодня записей нет. Если были траты или доходы, самое время внести."
+    return "🌙 <b>Итоги дня</b>\n\n" + period_report("today")
+
+
+async def send_summary(bot):
+    await refresh()
+    await bot.send_message(OWNER, summary(), parse_mode="HTML")
+
+
+async def evening(bot):
+    hour, minute = map(int, SUMMARY_TIME.split(":"))
+    while True:
+        now = datetime.now(TZ)
+        at = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if at <= now:
+            at += timedelta(days=1)
+        await asyncio.sleep(at.timestamp() - now.timestamp())
+        try:
+            await send_summary(bot)
+        except Exception:
+            logging.exception("summary")
+
+
+async def start_evening(application):
+    application.bot_data["evening"] = asyncio.create_task(evening(application.bot))
+
+
+async def stop_evening(application):
+    application.bot_data["evening"].cancel()
+
+
+app = (Application.builder().token(os.environ["BOT_TOKEN"])
+       .post_init(start_evening).post_stop(stop_evening).build())
 app.add_handler(CommandHandler(["start", "today", "month", "stats"], on_text))
 app.add_handler(CommandHandler("sync", sync))
 app.add_handler(CallbackQueryHandler(on_button))
